@@ -21,12 +21,13 @@ python scripts/hltv.py news --limit 10
 python scripts/hltv.py matches --scope live
 python scripts/hltv.py matches --scope upcoming --limit 20
 python scripts/hltv.py results --limit 20
-python scripts/hltv.py ranking --limit 20
-python scripts/hltv.py ranking --date 2026-12-01 --limit 10
+python scripts/hltv.py ranking --limit 100
+python scripts/hltv.py ranking --date 2026-12-01 --limit 100
 python scripts/hltv.py events --status ongoing
 python scripts/hltv.py search "DENDELE"
 python scripts/hltv.py team "DENDELE"
 python scripts/hltv.py player "ZywOo"
+python scripts/hltv.py stats --months 3 --status active --team-level top30 --min-maps 5 --limit 100
 python scripts/hltv.py article "<hltv-news-url>"
 python scripts/hltv.py match "<hltv-match-url>"
 ```

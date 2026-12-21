@@ -8,9 +8,9 @@ Works with **Antigravity**, **Codex**, **Claude Code**, and any agent supporting
 
 | Layer | Tool | Purpose |
 |---|---|---|
-| 1. Fast CLI | `scripts/hltv.py` | News, live/upcoming matches, results, world & historical rankings, events, player/team profiles, article body (zero browser required) |
+| 1. Fast CLI | `scripts/hltv.py` | News, live/upcoming matches, results, world & historical rankings (up to Top 100), **3-month Rating 3.0 Player Explorer (`stats`)**, events, profiles, match details & multi-profile rotation |
 | 2. Browser Bridge | `opencli-extensions/hltv/*.js` + `@jackwener/opencli` | Deep `/stats/*` views (`player-form`, `map-pool`, `player-duel`, `match-series`), plus `news`, `article` comments, and `forum` threads via your logged-in Chrome |
-| 3. Cross-Check & EV | `scripts/hltv_intel.py`, `scripts/ev_audit.py` | Liquipedia CS2 MediaWiki cross-check, forum noise filter (`bait`/`meme`/`copium`), optional Polymarket CS2 market lookup & net EV calculator |
+| 3. Cross-Check, DB & EV | `scripts/cs2_db.py`, `scripts/hltv_intel.py`, `scripts/ev_audit.py` | 11-table SQLite WAL database (`data/cs2_intel.db`), Liquipedia cross-check, forum noise filter, optional Polymarket CS2 market snapshots & net EV calculator |
 
 ## Quick Start
 
@@ -42,7 +42,17 @@ opencli hltv article "<hltv-news-url>" --comments 20 -f json
 opencli hltv forum "https://www.hltv.org/forums" --limit 25 -f json
 ```
 
-### 3. Optional: Liquipedia + forum noise filter + Polymarket EV
+### 3. SQLite relational database (`docs/cs2_db_schema.md`)
+
+```bash
+python scripts/cs2_db.py sync-all
+python scripts/cs2_db.py sync-player-stats --months 3 --min-maps 5 --max-pages 12
+python scripts/cs2_db.py sync-match-details --limit 25
+python scripts/cs2_db.py sync-map-pool --top 10
+python scripts/cs2_db.py stats
+```
+
+### 4. Optional: Liquipedia + forum noise filter + Polymarket EV
 
 ```bash
 python scripts/hltv_intel.py --query "DENDELE"
@@ -77,4 +87,4 @@ Unofficial research tool. All match, news, and ranking data belongs to HLTV.org 
 
 ## License
 
-[MIT](LICENSE)
+[MIT-NC (Non-Commercial)](LICENSE)

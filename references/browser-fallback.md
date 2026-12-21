@@ -9,6 +9,12 @@
 3. 需要逐项结构化读取时，对已加载页面用只读 DOM 查询。下列选择器可作为起点。
 4. 若出现要求用户点击的验证，把控制权交给用户完成；验证通过后重新读取当前页。退出状态 `3` 和验证页都不代表“没有数据”。
 
+## 先让脚本自动换指纹
+
+同一命令失败后不要立即原样重跑多次。脚本现在会轮换 Chromium 指纹并短暂退避，先保留原命令运行一次，观察是否自动恢复。需要确认它是否经历验证时，在 PowerShell 中设置 `$env:HLTV_DEBUG = "1"`；标准错误里的 `challenge with …; retrying as …` 表示已切换指纹，`request succeeded with impersonation profile …` 表示该指纹恢复成功。`--attempts N` 调整最多尝试数，`--profiles a,b,c` 只用于指定排障顺序；这两个选项放在 `match`、`team` 等子命令之前。
+
+自动轮换只改变公开页面的网络指纹与短退避，不攻击验证、不复用别人的 Cookie。多个指纹均被拦截时再进入下面的浏览器流程，并避免在短时间内连续请求页面。
+
 RSS 新闻地址是 `https://www.hltv.org/rss/news`。其他常见地址：
 
 | 信息 | 页面 |
@@ -53,7 +59,7 @@ RSS 新闻地址是 `https://www.hltv.org/rss/news`。其他常见地址：
 
 选手页由 `.playerNickname`、`.playerRealname` 取昵称和真名；`.playerTeam a[href^='/team/']` 取当前队伍，`.playerAge` 取年龄与生日，`.player-stat` 取当前展示的表现卡片。`.playerProfile img.flag` 的第一个国旗用于国家/地区。搜索结果的 `data-result-type="TEAM"` 与 `"PLAYER"` 可用来挑选正确候选。
 
-`/stats/*` 页面会额外触发验证。需要其中排行榜时，只使用验证通过后实际显示的表格，并把日期、筛选条件、地图、时间段和最低地图数一并记录；未显示这些筛选条件时不要给数字补上下文。
+旧 `/stats/*` 页面会额外触发验证。选手表现排行优先用脚本的 `stats` 命令：它读取 Player explorer 使用的 `/players/explore/list` 片段，不经过受严格验证的 `/stats/*` 路径，返回所选时间窗内达到最低地图数的 Rating 3.0、地图数、近期胜负、FACEIT ELO、状态、战队、年龄和国家／地区。需要独立战队统计、地图统计或其他旧统计组件时，再使用验证通过后实际显示的表格，并把日期、筛选条件、地图、时间段和最低地图数一并记录；未显示这些筛选条件时不要给数字补上下文。
 
 ## 参考来源
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sys
 import time
@@ -12,7 +13,7 @@ from datetime import date, datetime, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote, urljoin, urlparse
+from urllib.parse import quote, urlencode, urljoin, urlparse
 
 try:
     from curl_cffi import requests as http
@@ -32,7 +33,19 @@ except ImportError as exc:  # pragma: no cover
 
 
 BASE = "https://www.hltv.org"
-USER_AGENT_PROFILE = "chrome"
+# Cloudflare's scoring is intermittent and varies by TLS/HTTP fingerprint. Keep
+# several Chromium-based profiles so a challenge on one does not end the lookup.
+PREFERRED_PROFILES = (
+    "chrome154",
+    "chrome146",
+    "edge101",
+    "chrome",
+    "chrome136",
+    "chrome131",
+    "chrome124",
+)
+DEFAULT_ATTEMPTS = 5
+RETRY_DELAYS = (0.75, 1.5, 2.25, 3.0)
 
 
 class HltvError(RuntimeError):
@@ -97,21 +110,71 @@ def int_or_none(value: str | None) -> int | None:
     return int(match.group()) if match else None
 
 
-class HltvClient:
-    """Small sequential client with one polite retry for ordinary pages."""
+def debug_log(message: str) -> None:
+    if os.environ.get("HLTV_DEBUG") == "1":
+        print(f"[hltv] {message}", file=sys.stderr)
 
-    def __init__(self, timeout: int = 30):
+
+def supported_profiles(preferred: tuple[str, ...] | list[str]) -> list[str]:
+    """Return profiles understood by the installed curl_cffi, preserving order."""
+    try:
+        from curl_cffi.requests.impersonate import BrowserType
+
+        available = {item.value for item in BrowserType}
+    except (ImportError, AttributeError):
+        available = set()
+    selected = [
+        profile
+        for profile in preferred
+        if profile == "chrome" or not available or profile in available
+    ]
+    return selected or ["chrome"]
+
+
+class HltvClient:
+    """Sequential client that rotates browser fingerprints after a challenge."""
+
+    def __init__(
+        self,
+        timeout: int = 30,
+        attempts: int = DEFAULT_ATTEMPTS,
+        profiles: list[str] | None = None,
+    ):
         self.timeout = timeout
-        self.session = self._new_session()
+        requested = profiles or list(PREFERRED_PROFILES)
+        self.profiles = supported_profiles(requested)
+        if profiles and not self.profiles:
+            raise HltvError("No supported curl_cffi impersonation profile was selected.")
+        self.attempts = max(1, min(attempts, len(self.profiles)))
+        self.profile_index = 0
+        self.session: Any | None = None
+        self.session_profile: str | None = None
 
     @staticmethod
-    def _new_session() -> Any:
-        return http.Session(impersonate=USER_AGENT_PROFILE)
+    def _new_session(profile: str) -> Any:
+        return http.Session(impersonate=profile)
+
+    def _rotate_profile(self) -> str:
+        old_profile = self.session_profile
+        if self.session is not None and hasattr(self.session, "close"):
+            self.session.close()
+        self.session = None
+        self.session_profile = None
+        self.profile_index = (self.profile_index + 1) % len(self.profiles)
+        return old_profile or self.profiles[self.profile_index]
 
     def get(self, target: str) -> dict[str, Any]:
         url = self._url(target)
         last_error: Exception | None = None
-        for attempt in range(2):
+        used_profiles: list[str] = []
+        for attempt in range(self.attempts):
+            profile = self.profiles[self.profile_index]
+            if self.session is None or self.session_profile != profile:
+                self.session = self._new_session(profile)
+                self.session_profile = profile
+                debug_log(f"using curl_cffi impersonation profile {profile}")
+            if profile not in used_profiles:
+                used_profiles.append(profile)
             try:
                 response = self.session.get(
                     url,
@@ -123,12 +186,17 @@ class HltvClient:
                     },
                 )
             except Exception as exc:  # curl_cffi exposes several transport errors
-                last_error = exc
-                if attempt == 0:
-                    time.sleep(1.0)
-                    self.session = self._new_session()
-                    continue
-                raise HltvError(f"Request failed for {url}: {exc}") from exc
+                last_error = HltvError(f"Request failed for {url}: {exc}")
+                if attempt + 1 >= self.attempts:
+                    raise last_error from exc
+                delay = RETRY_DELAYS[min(attempt, len(RETRY_DELAYS) - 1)]
+                self._rotate_profile()
+                debug_log(
+                    f"transport error with {profile}; retrying as "
+                    f"{self.profiles[self.profile_index]} in {delay:.2f}s"
+                )
+                time.sleep(delay)
+                continue
 
             body = response.content
             preview = body[:8000].decode("utf-8", errors="ignore")
@@ -143,14 +211,20 @@ class HltvClient:
             )
             if challenged:
                 last_error = HltvBlocked(
-                    "HLTV returned a Cloudflare verification page. Use the "
-                    "browser fallback in references/browser-fallback.md."
+                    f"HLTV returned a Cloudflare verification page to profile {profile}."
                 )
-                if attempt == 0:
-                    time.sleep(1.5)
-                    self.session = self._new_session()
-                    continue
-                raise last_error
+                if attempt + 1 >= self.attempts:
+                    break
+                delay = RETRY_DELAYS[min(attempt, len(RETRY_DELAYS) - 1)]
+                self._rotate_profile()
+                debug_log(
+                    f"challenge with {profile}; retrying as "
+                    f"{self.profiles[self.profile_index]} in {delay:.2f}s"
+                )
+                time.sleep(delay)
+                continue
+            if attempt:
+                debug_log(f"request succeeded with impersonation profile {profile}")
             if response.status_code == 404:
                 raise HltvNotFound(f"HLTV page not found: {url}")
             if response.status_code == 429:
@@ -164,7 +238,11 @@ class HltvClient:
             if "Page not found" in preview and "requested URL doesn't exist" in preview:
                 raise HltvNotFound(f"HLTV page not found: {url}")
             return {"url": str(response.url), "content": body, "html": response.text}
-        raise HltvError(str(last_error or f"Unable to fetch {url}"))
+        raise HltvBlocked(
+            f"HLTV returned a Cloudflare verification page after "
+            f"{len(used_profiles)} attempts ({', '.join(used_profiles)}). "
+            "Use the browser fallback in references/browser-fallback.md."
+        ) from last_error
 
     @staticmethod
     def _url(target: str) -> str:
@@ -629,6 +707,167 @@ def parse_match(response: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def parse_explorer_page(
+    response: dict[str, Any], offset: int
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Parse HLTV's Player explorer HTMX fragment.
+
+    This is the current public source behind /players/explore and is not gated
+    by the stricter /stats prefix verification.
+    """
+    soup = soup_for(response)
+    players: list[dict[str, Any]] = []
+    for index, row in enumerate(soup.select("details.explorer-row")):
+        details_path = row.get("hx-get")
+        rating_text = node_text(row.select_one(".explorer-col-rating"))
+        elo_text = node_text(row.select_one(".explorer-col-faceit"))
+        flag = row.select_one(".explorer-flag")
+        status_node = row.select_one(
+            ".explorer-summary .explorer-col-player > .explorer-status"
+        )
+        team_node = row.select_one(
+            ".explorer-summary .explorer-col-team .explorer-team-name"
+        )
+        players.append(
+            {
+                "position": offset + index + 1,
+                "player_id": identifier(details_path, "players/explore"),
+                "nickname": node_text(row.select_one(".explorer-nick")),
+                "real_name": node_text(row.select_one(".explorer-realname")),
+                "country": clean(flag.get("alt", "")) if flag else None,
+                "status": node_text(status_node) or None,
+                "team": node_text(team_node) or None,
+                "age": int_or_none(node_text(row.select_one(".explorer-col-age"))),
+                "maps_played": int_or_none(node_text(row.select_one(".explorer-col-maps"))),
+                "recent_form": [
+                    node_text(item)
+                    for item in row.select(
+                        ".explorer-summary .explorer-form .explorer-outcome"
+                    )
+                ],
+                "faceit_elo": int_or_none(elo_text),
+                "rating_3_0": (
+                    float(rating_text)
+                    if re.fullmatch(r"\d+(?:\.\d+)?", rating_text)
+                    else None
+                ),
+                "details_url": absolute(details_path),
+            }
+        )
+
+    pager = soup.select_one(".pagination-bottom")
+    pager_text = node_text(pager)
+    match = re.search(r"(\d+)\s*-\s*(\d+)\s+of\s+(\d+)", pager_text)
+    start = int(match.group(1)) if match else offset + 1
+    end = int(match.group(2)) if match else offset + len(players)
+    total = int(match.group(3)) if match else len(players)
+    next_link = soup.select_one("a.pagination-next[href]")
+    has_more = next_link is not None and "inactive" not in (next_link.get("class") or [])
+    pagination = {
+        "start": start,
+        "end": end,
+        "total_matching": total,
+        "has_more": has_more,
+        "next_offset": offset + len(players) if has_more else None,
+    }
+    return players, pagination
+
+
+def fetch_explorer_stats(client: HltvClient, args: argparse.Namespace) -> dict[str, Any]:
+    """Fetch one or more 25-row Player explorer pages and normalize them."""
+    if args.limit < 1 or args.limit > 100:
+        raise HltvError("stats --limit must be between 1 and 100.")
+    if args.min_maps < 1:
+        raise HltvError("stats --min-maps must be at least 1.")
+    if args.offset < 0 or args.offset % 25 != 0:
+        raise HltvError("stats --offset must be a non-negative multiple of 25.")
+
+    team_level = {
+        "top20": ("insideTop", 20),
+        "top30": ("insideTop", 30),
+        "outside20": ("outsideTop", 20),
+        "outside30": ("outsideTop", 30),
+    }
+    players: list[dict[str, Any]] = []
+    pages: list[dict[str, Any]] = []
+    offset = args.offset
+    source_urls: list[str] = []
+    total_matching: int | None = None
+    has_more = False
+
+    while len(players) < args.limit:
+        params: dict[str, str] = {
+            "months": str(args.months),
+            "minMaps": str(args.min_maps),
+        }
+        if args.status != "all":
+            params["status"] = args.status
+        if args.team_level != "all":
+            key, value = team_level[args.team_level]
+            params[key] = str(value)
+        if args.min_elo:
+            params["minElo"] = str(args.min_elo)
+        if args.region:
+            params["region"] = args.region
+        if args.sort != "rating":
+            params["sort"] = args.sort
+        if args.order:
+            params["order"] = args.order
+        if offset:
+            params["offset"] = str(offset)
+
+        path = "/players/explore/list?" + urlencode(params)
+        response = client.get(path)
+        source_urls.append(response["url"])
+        page_players, pagination = parse_explorer_page(response, offset)
+        pages.append({"offset": offset, "returned": len(page_players), **pagination})
+        total_matching = pagination["total_matching"]
+        players.extend(page_players)
+        has_more = pagination["has_more"]
+        if not has_more or not page_players:
+            break
+        offset += len(page_players)
+        if len(players) < args.limit:
+            time.sleep(0.2)
+
+    players = players[: args.limit]
+    last_page = pages[-1] if pages else {}
+    more_available = bool(last_page.get("has_more"))
+    next_offset = last_page.get("next_offset") if more_available else None
+    effective_order = args.order
+    if effective_order is None and args.sort == "rating":
+        effective_order = "desc"
+    return {
+        "retrieved_at": datetime.now(timezone.utc)
+        .isoformat(timespec="seconds")
+        .replace("+00:00", "Z"),
+        "view": "player_explorer",
+        "filters": {
+            "months": args.months,
+            "status": args.status,
+            "team_level": args.team_level,
+            "min_maps": args.min_maps,
+            "min_elo": args.min_elo or None,
+            "region": args.region,
+            "sort": args.sort,
+            "order": effective_order,
+        },
+        "metric": "rating_3_0",
+        "pagination": {
+            "offset": args.offset,
+            "limit": args.limit,
+            "returned": len(players),
+            "total_matching": total_matching,
+            "has_more": more_available,
+            "next_offset": next_offset,
+            "pages_fetched": pages,
+        },
+        "players": players,
+        "source_urls": source_urls,
+        "source_url": source_urls[0] if source_urls else None,
+    }
+
+
 def resolve_entity(client: HltvClient, value: str, kind: str) -> str:
     if value.startswith(("http://", "https://", "/")) or re.match(
         rf"^{kind}/\d+/", value
@@ -656,6 +895,16 @@ def build_parser() -> argparse.ArgumentParser:
         description="Read public HLTV.ORG Counter-Strike information as JSON.",
     )
     parser.add_argument("--timeout", type=int, default=30, help="HTTP timeout in seconds")
+    parser.add_argument(
+        "--attempts",
+        type=int,
+        default=DEFAULT_ATTEMPTS,
+        help="Browser fingerprints to try after a Cloudflare challenge",
+    )
+    parser.add_argument(
+        "--profiles",
+        help="Comma-separated curl_cffi profiles; mainly for diagnostics",
+    )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     news = subparsers.add_parser("news", help="latest news from HLTV RSS")
@@ -698,11 +947,53 @@ def build_parser() -> argparse.ArgumentParser:
 
     match = subparsers.add_parser("match", help="match score, maps and player stats")
     match.add_argument("target")
+
+    stats = subparsers.add_parser(
+        "stats",
+        help="player performance leaderboard from HLTV Player explorer",
+    )
+    stats.add_argument("--months", type=int, choices=[1, 3, 6, 12], default=6)
+    stats.add_argument(
+        "--status",
+        choices=["all", "active", "benched", "free-agent"],
+        default="all",
+    )
+    stats.add_argument(
+        "--team-level",
+        choices=["all", "top20", "top30", "outside20", "outside30"],
+        default="all",
+    )
+    stats.add_argument("--min-maps", type=int, default=5)
+    stats.add_argument("--min-elo", type=int, default=0)
+    stats.add_argument(
+        "--region",
+        choices=[
+            "African Union",
+            "Asia",
+            "Europe",
+            "North America",
+            "Oceania",
+            "South America",
+        ],
+    )
+    stats.add_argument(
+        "--sort",
+        choices=["rating", "maps", "age", "team", "nick"],
+        default="rating",
+    )
+    stats.add_argument("--order", choices=["asc", "desc"])
+    stats.add_argument("--offset", type=int, default=0)
+    stats.add_argument("--limit", type=int, default=25)
     return parser
 
 
 def run(args: argparse.Namespace) -> dict[str, Any]:
-    client = HltvClient(args.timeout)
+    profiles = (
+        [profile.strip() for profile in args.profiles.split(",") if profile.strip()]
+        if args.profiles
+        else None
+    )
+    client = HltvClient(args.timeout, attempts=args.attempts, profiles=profiles)
     if args.command == "news":
         response = client.get("/rss/news")
         return {
@@ -764,6 +1055,8 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         return parse_player(response)
     if args.command == "match":
         return parse_match(client.get(args.target))
+    if args.command == "stats":
+        return fetch_explorer_stats(client, args)
     raise HltvError(f"Unknown command: {args.command}")
 
 
